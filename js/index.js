@@ -649,7 +649,8 @@ function buildAudioProxyUrl(url) {
 
 const SOURCE_OPTIONS = [
     { value: "netease", label: "网易云音乐" },
-    { value: "joox", label: "JOOX音乐" }
+    { value: "joox", label: "JOOX音乐" },
+    { value: "audius", label: "Audius" }
 ];
 
 function normalizeSource(value) {
@@ -816,6 +817,17 @@ const API = {
     },
 
     search: async (keyword, source = "netease", count = 20, page = 1) => {
+        if (source === "audius") {
+            const tracks = await audiusCatalog.search(keyword, count);
+            return tracks.map(track => ({
+                id: track.id,
+                name: track.title,
+                artist: track.user?.name,
+                permalink: track.permalink,
+                source,
+            }));
+        }
+
         const signature = API.generateSignature();
         const url = `${API.baseUrl}?types=search&source=${source}&name=${encodeURIComponent(keyword)}&count=${count}&pages=${page}&s=${signature}`;
 
@@ -1035,7 +1047,7 @@ const state = {
     currentPlaylist: savedCurrentPlaylist, // 'online', 'search', or 'playlist'
     searchPage: savedLastSearchState?.page || 1,
     searchKeyword: savedLastSearchState?.keyword || "", // 确保这里有初始值
-    searchSource: savedLastSearchState ? savedLastSearchState.source : savedSearchSource,
+    searchSource: savedSearchSource,
     hasMoreResults: typeof savedLastSearchState?.hasMore === "boolean" ? savedLastSearchState.hasMore : true,
     currentSong: savedCurrentSong,
     currentArtworkUrl: null,
@@ -2517,7 +2529,7 @@ function persistLastSearchState() {
 
 function restoreStateFromSnapshot(snapshot) {
     const sanitized = sanitizeStoredSearchState(snapshot, state.searchSource || SOURCE_OPTIONS[0].value);
-    if (!sanitized || !sanitized.keyword) {
+    if (!sanitized || !sanitized.keyword || sanitized.source !== state.searchSource) {
         return false;
     }
     state.searchKeyword = sanitized.keyword;
@@ -2552,6 +2564,8 @@ function handleSearchInputFocus() {
     if (!dom.searchInput) {
         return;
     }
+
+    if (lastSearchStateCache?.source !== state.searchSource) return;
 
     const currentValue = dom.searchInput.value.trim();
     if (currentValue && state.searchKeyword && currentValue !== state.searchKeyword) {
@@ -3027,17 +3041,21 @@ function handleSourceSelection(event) {
     }
 }
 
+let searchSourceRevision = 0;
+
 function selectSearchSource(source) {
     const normalized = normalizeSource(source);
     if (normalized === state.searchSource) {
         closeSourceMenu();
         return;
     }
+    searchSourceRevision++;
     state.searchSource = normalized;
     safeSetLocalStorage("searchSource", normalized);
     updateSourceLabel();
     buildSourceMenu();
     closeSourceMenu();
+    hideSearchResults();
 }
 
 function buildQualityMenu() {
@@ -4028,6 +4046,8 @@ function updateCurrentSongInfo(song, options = {}) {
 
 // 搜索功能 - 修复搜索下拉框显示问题
 async function performSearch(isLiveSearch = false) {
+    if (dom.searchBtn.disabled) return;
+
     const query = dom.searchInput.value.trim();
     if (!query) {
         showNotification("请输入搜索关键词", "error");
@@ -4039,6 +4059,7 @@ async function performSearch(isLiveSearch = false) {
     }
 
     const source = normalizeSource(state.searchSource);
+    const sourceRevision = searchSourceRevision;
     state.searchSource = source;
     safeSetLocalStorage("searchSource", source);
     updateSourceLabel();
@@ -4074,6 +4095,7 @@ async function performSearch(isLiveSearch = false) {
 
         // 执行搜索
         const results = await API.search(query, source, 20, state.searchPage);
+        if (sourceRevision !== searchSourceRevision) return;
         debugLog(`API返回结果数量: ${results.length}`);
 
         if (state.searchPage === 1) {
@@ -4082,7 +4104,7 @@ async function performSearch(isLiveSearch = false) {
             state.searchResults = [...state.searchResults, ...results];
         }
 
-        state.hasMoreResults = results.length === 20;
+        state.hasMoreResults = source !== "audius" && results.length === 20;
 
         // 显示搜索结果
         displaySearchResults(results, {
@@ -4098,8 +4120,9 @@ async function performSearch(isLiveSearch = false) {
         }
 
     } catch (error) {
+        if (sourceRevision !== searchSourceRevision) return;
         console.error("搜索失败:", error);
-        showNotification("搜索失败，请稍后重试", "error");
+        showNotification(error.status === 429 ? "Audius 请求过多，请稍后再试" : "搜索失败，请稍后重试", "error");
         hideSearchResults();
         debugLog(`搜索失败: ${error.message}`);
     } finally {
@@ -4111,7 +4134,7 @@ async function performSearch(isLiveSearch = false) {
 
 // 加载更多搜索结果
 async function loadMoreResults() {
-    if (!state.hasMoreResults || !state.searchKeyword) {
+    if (state.searchSource === "audius" || !state.hasMoreResults || !state.searchKeyword) {
         debugLog("没有更多结果或搜索关键词为空");
         return;
     }
@@ -4122,6 +4145,8 @@ async function loadMoreResults() {
         return;
     }
 
+    const previousResults = state.searchResults;
+    const sourceRevision = searchSourceRevision;
     try {
         loadMoreBtn.disabled = true;
         loadMoreBtn.innerHTML = '<span class="loader"></span><span>加载中...</span>';
@@ -4133,6 +4158,7 @@ async function loadMoreResults() {
         state.searchSource = source;
         safeSetLocalStorage("searchSource", source);
         const results = await API.search(state.searchKeyword, source, 20, state.searchPage);
+        if (sourceRevision !== searchSourceRevision || previousResults !== state.searchResults) return;
 
         if (results.length > 0) {
             state.searchResults = [...state.searchResults, ...results];
@@ -4148,6 +4174,7 @@ async function loadMoreResults() {
             debugLog("没有更多结果");
         }
     } catch (error) {
+        if (sourceRevision !== searchSourceRevision || previousResults !== state.searchResults) return;
         console.error("加载更多失败:", error);
         showNotification("加载失败，请稍后重试", "error");
         state.searchPage--; // 回退页码
@@ -4195,6 +4222,22 @@ function createSearchResultItem(song, index) {
 
     const actions = document.createElement("div");
     actions.className = "search-result-actions";
+
+    if (song.source === "audius") {
+        const trackPage = audiusCatalog.trackPage(song.permalink);
+        if (trackPage) {
+            const link = document.createElement("a");
+            link.href = trackPage;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.style.color = "inherit";
+            link.textContent = "去 Audius 收听";
+            link.setAttribute("aria-label", `去 Audius 收听 ${title.textContent}（新标签页）`);
+            actions.appendChild(link);
+        }
+        item.append(info, actions);
+        return item;
+    }
 
     const favoriteButton = document.createElement("button");
     favoriteButton.className = "action-btn favorite favorite-toggle";
