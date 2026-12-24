@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Audius 曲库搜索 · Solara</title>
+    <style>
+        body { margin: 0; padding: 24px; background: #e8f6f1; color: #223d37; font: 16px/1.55 system-ui, sans-serif; }
+        main { max-width: 680px; margin: 0 auto; padding: clamp(16px, 5vw, 40px); background: #fff; border: 1px solid #cce5dd; border-radius: 20px; }
+        h1 { margin-bottom: 12px; }
+        a { color: #08644f; }
+        form { display: flex; flex-wrap: wrap; gap: 8px; }
+        label { flex-basis: 100%; }
+        input, button { font: inherit; padding: 10px 12px; border: 1px solid #89a89f; border-radius: 8px; }
+        input { flex: 1 1 160px; min-width: 0; }
+        button { background: #126b57; color: #fff; cursor: pointer; }
+        ul { padding: 0; list-style: none; }
+        li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-bottom: 1px solid #d5e8e2; }
+        li span { overflow-wrap: anywhere; }
+    </style>
+</head>
+<body>
+    <main>
+        <a href="/">返回 Solara</a>
+        <h1>Audius 曲库搜索</h1>
+        <form id="search">
+            <label for="query">歌曲名、歌手或风格</label>
+            <input type="search" id="query" name="query" maxlength="120" required placeholder="例如 jazz、lofi">
+            <button type="submit">搜索</button>
+        </form>
+        <p id="status" role="status">搜索后可前往 Audius 官方页面收听。</p>
+        <ul id="results" aria-label="搜索结果"></ul>
+    </main>
+    <script>
+        const form = document.querySelector('#search');
+        const input = document.querySelector('#query');
+        const status = document.querySelector('#status');
+        const results = document.querySelector('#results');
+        const audiusOrigin = 'https://audius.co';
+        let activeSearch;
+
+        form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            activeSearch?.abort();
+            results.replaceChildren();
+            const query = input.value.trim();
+            if (!query) {
+                status.textContent = '请输入搜索关键词。';
+                return;
+            }
+
+            const controller = new AbortController();
+            activeSearch = controller;
+            status.textContent = '正在搜索 Audius…';
+            const url = new URL('https://api.audius.co/v1/tracks/search');
+            url.search = new URLSearchParams({ query, limit: '20' });
+
+            try {
+                const response = await fetch(url, {
+                    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
+                });
+                if (!response.ok) {
+                    throw new Error(response.status === 429 ? 'rate limited' : 'search unavailable');
+                }
+                const { data } = await response.json();
+                if (controller.signal.aborted) return;
+
+                for (const track of data) {
+                    if (!track?.title || !/^\/[\w.-]+\/[\w.-]+$/.test(track.permalink ?? '')) continue;
+                    const item = document.createElement('li');
+                    const label = document.createElement('span');
+                    label.textContent = track.user?.name ? `${track.title} · ${track.user.name}` : track.title;
+                    const link = document.createElement('a');
+                    link.href = new URL(track.permalink, audiusOrigin).href;
+                    link.target = '_blank';
+                    link.rel = 'noopener noreferrer';
+                    link.textContent = '去 Audius 收听';
+                    link.setAttribute('aria-label', `去 Audius 收听 ${label.textContent}（新标签页）`);
+                    item.append(label, link);
+                    results.append(item);
+                }
+
+                status.textContent = results.childElementCount
+                    ? `找到 ${results.childElementCount} 条结果，点「去 Audius 收听」打开官方歌曲页。`
+                    : '没有找到歌曲，试试其他关键词。';
+            } catch (error) {
+                if (controller.signal.aborted) return;
+                status.textContent = error.message === 'rate limited'
+                    ? 'Audius 请求过多，请稍后再试。'
+                    : '暂时无法连接 Audius，请稍后再试。';
+            }
+        });
+    </script>
+</body>
+</html>
